@@ -6,6 +6,9 @@ import io
 import os
 import re
 import wave
+import time
+import hmac
+import hashlib
 from urllib.parse import quote
 
 import httpx
@@ -51,19 +54,29 @@ HTML = r"""<!doctype html><html lang="hi"><head><meta charset="utf-8"><meta name
 <section><label for="script">हिंदी स्क्रिप्ट</label><textarea id="script" maxlength="4000" placeholder="अपनी कहानी यहाँ लिखो..."></textarea>
 <div class="row"><div><label for="voice">आवाज</label><select id="voice"><option>Kore</option><option>Puck</option><option>Charon</option><option>Fenrir</option><option>Aoede</option><option>Leda</option><option>Orus</option><option>Zephyr</option><option>Fola</option></select></div><div><label for="style">बोलने का अंदाज</label><select id="style"><option value="narrator">कहानी सुनाने वाला</option><option value="natural">सामान्य</option><option value="hero">हीरो</option><option value="villain">विलेन</option><option value="childlike">बच्चे जैसा</option><option value="comedy">मजेदार</option><option value="scary">डरावना</option><option value="sad">उदास</option><option value="energetic">जोशीला</option></select></div></div>
 <label for="model">Gemini मॉडल</label><select id="model"><option value="gemini-3.8-flash-tts">3.8 Flash TTS</option><option value="gemini-3.8-flash-lite-tts">3.8 Flash Lite TTS</option></select>
-<label for="key">Google AI Studio API Key</label><input id="key" type="password" autocomplete="off" placeholder="अपनी API Key यहाँ डालो"><p class="small">API Key चैट में मत भेजना। सर्वर इसे सेव नहीं करता। इस पेज से यह केवल Google API को अनुरोध भेजने के लिए इस्तेमाल होगी। मुफ्त लिमिट आपके Google अकाउंट पर निर्भर है।</p>
+<label for="password">निजी वेबसाइट पासवर्ड (पहली बार)</label><input id="password" type="password" autocomplete="off" placeholder="Render में सेट किया हुआ CARTOON_VOICE_PASSWORD"><p class="small">Gemini API Key को Render की Environment सेटिंग में एक बार सुरक्षित रखना है। यहाँ API Key कभी मत डालना। पहली सफल लॉगिन के बाद मोबाइल में 30 दिन तक लॉगिन बना रहेगा।</p>
 <button id="run">आवाज बनाओ</button><div class="status" id="status" role="status"></div><audio id="player" controls hidden></audio><a id="download" class="download" hidden download="cartoon-voice.wav">⬇ WAV डाउनलोड करो</a></section>
-<p class="small">ChatGPT से मिली लिंक में स्क्रिप्ट पहले से भरी होगी। आवाज बनने तक इस टैब को खुला रखो। इस साइट पर API Key सेव नहीं होती; टैब बंद करने पर दोबारा डालनी पड़ेगी।</p>
+<p class="small">ChatGPT से मिली लिंक में स्क्रिप्ट पहले से भरी होगी। अपनी Google API Key केवल Render Environment में सेट करें; इस पेज या चैट में न डालें। Render Free और Google की अपनी सीमाएँ लागू होंगी।</p>
 </main><script>
 const $=id=>document.getElementById(id);
-try {const p=new URLSearchParams(location.hash.slice(1)); for(const f of ['script','voice','style','model'])if(p.has(f))$(f).value=p.get(f); history.replaceState(null,'',location.pathname);}catch(e){}
+try {const p=new URLSearchParams(location.hash.slice(1));for(const f of ['script','voice','style','model'])if(p.has(f))$(f).value=p.get(f); history.replaceState(null,'',location.pathname);}catch(e){}
 let current=null;
 $('run').addEventListener('click',async()=>{
- const btn=$('run'); const script=$('script').value.trim(); const key=$('key').value.trim();
- if(!script||!key){$('status').textContent='स्क्रिप्ट और API Key दोनों जरूरी हैं।';return;}
+ const btn=$('run'); const script=$('script').value.trim();
+ if(!script){$('status').textContent='पहले हिंदी स्क्रिप्ट डालो।';return;}
  btn.disabled=true;$('status').textContent='आवाज तैयार हो रही है...';$('player').hidden=true;$('download').hidden=true;
  try{
-  const res=await fetch('/api/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({script,api_key:key,voice:$('voice').value,style:$('style').value,model:$('model').value})});
+  let input={script,voice:$('voice').value,style:$('style').value,model:$('model').value};
+  const generate=()=>fetch('/api/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(input)});
+  let res=await generate();
+  if(res.status===401){
+   const password=$('password').value;
+   if(!password){throw Error('पहली बार वेबसाइट पासवर्ड डालो।');}
+   let login=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password})});
+   if(!login.ok){let problem=await login.json();throw Error(problem.error||'Login failed');}
+   $('password').value='';
+   res=await generate();
+  }
   if(!res.ok){let j=await res.json();throw Error(j.error||'Generation failed');}
   const blob=await res.blob();if(current)URL.revokeObjectURL(current);current=URL.createObjectURL(blob);
   $('player').src=current;$('player').hidden=false;$('download').href=current;$('download').hidden=false;$('status').textContent='आवाज तैयार! सुनो या डाउनलोड करो।';
@@ -83,19 +96,58 @@ async def voice_page(request: Request):
 async def health(request: Request):
     return JSONResponse({"ok": True, "key_stored": False})
 
+def _configured():
+    return bool(os.getenv("GEMINI_API_KEY", "").strip() and len(os.getenv("CARTOON_VOICE_PASSWORD", "")) >= 16)
+
+def _valid_session(request: Request):
+    password=os.getenv("CARTOON_VOICE_PASSWORD", "")
+    token=request.cookies.get("cv_session", "")
+    if not password or "." not in token:
+        return False
+    expires, signature=token.split(".",1)
+    if not expires.isdigit() or int(expires) < int(time.time()):
+        return False
+    expected=hmac.new(password.encode("utf-8"), ("cartoon-voice-session|"+expires).encode("ascii"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected,signature)
+
+@MCP.custom_route("/api/login", methods=["POST"])
+async def login(request: Request):
+    if not _configured():
+        return JSONResponse({"error":"पहले Render Environment में GEMINI_API_KEY और CARTOON_VOICE_PASSWORD सेट करो।"},status_code=503)
+    if request.headers.get("origin") and request.headers["origin"].rstrip("/") != str(request.base_url).rstrip("/"):
+        return JSONResponse({"error":"Cross-site requests denied"},status_code=403)
+    if request.headers.get("content-length") and int(request.headers["content-length"]) > 3000:
+        return JSONResponse({"error":"Request too long"},status_code=413)
+    try:
+        supplied=(await request.json()).get("password", "")
+    except (ValueError,AttributeError):
+        return JSONResponse({"error":"Invalid request"},status_code=400)
+    password=os.getenv("CARTOON_VOICE_PASSWORD", "")
+    if not isinstance(supplied,str) or not hmac.compare_digest(password,supplied):
+        return JSONResponse({"error":"वेबसाइट पासवर्ड सही नहीं है।"},status_code=401)
+    expiry=str(int(time.time())+30*24*60*60)
+    digest=hmac.new(password.encode("utf-8"), ("cartoon-voice-session|"+expiry).encode("ascii"), hashlib.sha256).hexdigest()
+    response=JSONResponse({"ok":True})
+    response.set_cookie("cv_session",expiry+"."+digest,max_age=30*24*60*60,httponly=True,secure=True,samesite="strict",path="/")
+    response.headers["Cache-Control"]="no-store"
+    return response
+
 @MCP.custom_route("/api/generate", methods=["POST"])
 async def generate(request: Request):
-    # There is no shared service API key. Each user brings a key directly in the browser.
+    if not _configured():
+        return JSONResponse({"error":"पहले Render Environment में GEMINI_API_KEY और CARTOON_VOICE_PASSWORD सेट करो।"},status_code=503)
+    if not _valid_session(request):
+        return JSONResponse({"error":"लॉगिन आवश्यक है।"},status_code=401)
     if request.headers.get("content-length") and int(request.headers["content-length"]) > 12000:
         return JSONResponse({"error":"Request too long"}, status_code=413)
     try:
         body = await request.json()
         script = body.get("script", "").strip()
-        key = body.get("api_key", "").strip()
+        key = os.getenv("GEMINI_API_KEY", "").strip()
         voice = body.get("voice", "Kore")
         style = body.get("style", "narrator")
         model = body.get("model", MODELS[0])
-        if not key or len(key) > 300 or not script or len(script) > 4000 or voice not in VOICES or style not in STYLES or model not in MODELS:
+        if not script or len(script) > 4000 or voice not in VOICES or style not in STYLES or model not in MODELS:
             return JSONResponse({"error": "Check key, script, voice and model."}, status_code=400)
         # Enforce same-origin browser requests. No CORS allowed.
         origin = request.headers.get("origin", "")
