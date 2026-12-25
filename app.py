@@ -14,10 +14,11 @@ from urllib.parse import quote
 import httpx
 import uvicorn
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
-MCP = FastMCP("Cartoon Voice AI", stateless_http=True, json_response=True)
+MCP = FastMCP("Cartoon Voice AI", stateless_http=True, json_response=True, transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=["cartoon-voice-mobile-manish.onrender.com", "cartoon-voice-mobile-manish.onrender.com:443", "localhost:*", "127.0.0.1:*"], allowed_origins=["https://chatgpt.com", "https://cartoon-voice-mobile-manish.onrender.com"]))
 BASE_URL = os.getenv("APP_URL", "https://cartoon-voice-mobile-manish.onrender.com").rstrip("/")
 MODELS = ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts")
 VOICES = ("Kore", "Puck", "Charon", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr", "Fola")
@@ -40,12 +41,12 @@ def list_voices() -> dict:
 
 @MCP.tool()
 def prepare_hindi_voice(script: str, voice: str = "Kore", style: str = "narrator", model: str = "gemini-3.8-flash-tts") -> dict:
-    """Prepare a private mobile-browser speech-generation link. Google API key is entered ONLY on the user's mobile page, never in chat. This tool does not generate audio by itself."""
+    """Prepare a private mobile-browser speech-generation link. The mobile page uses the owner's configured server key and private login. This tool does not generate audio by itself."""
     if not script.strip() or len(script) > 4000 or voice not in VOICES or style not in STYLES or model not in MODELS:
         return {"error": "Script must be 1-4000 chars and voice, style, model must be supported."}
     fragment = "script=" + quote(script.strip(), safe="") + "&voice=" + quote(voice) + "&style=" + quote(style) + "&model=" + quote(model)
     return {"mobile_voice_page": BASE_URL + "/voice#" + fragment,
-            "instructions": "Open this link on your mobile; paste your Google AI Studio API key in the private page; tap Generate voice and download WAV. Never paste your API key in ChatGPT. The key is sent only to Google via this HTTPS service for this request and is not saved by this server.",
+            "instructions": "Open this link on your mobile; use your private website password if prompted; tap Generate voice and download WAV. Never paste your password or API key in ChatGPT.",
             "status": "prepared, not generated"}
 
 HTML = r"""<!doctype html><html lang="hi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Cartoon Voice AI</title><style>
